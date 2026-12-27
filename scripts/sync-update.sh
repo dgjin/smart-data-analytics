@@ -38,7 +38,31 @@ commit=$(git rev-parse HEAD)
 printf '当前提交 %s %s\n' "$branch" "$commit"
 # wb 会重设 GIT_SSH_COMMAND。仅在本次推送及回读时为 SSH 接入工作台的 SOCKS5 代理。
 proxy_bin=$(mktemp -d)
-trap 'rm -f "$proxy_bin/ssh"; rmdir "$proxy_bin"' EXIT
+relay_pid=
+cleanup_sync() {
+  if [[ -n "$relay_pid" ]]; then
+    kill "$relay_pid" 2>/dev/null || true
+    wait "$relay_pid" 2>/dev/null || true
+  fi
+  rm -f "$proxy_bin/ssh" "$proxy_bin/ready"
+  rmdir "$proxy_bin"
+}
+trap cleanup_sync EXIT
+
+# 仅在本仓库明确配置了本机代理端口时启用临时转接，工作台始终使用 7890。
+upstream=$(git config --local --get wb.socksUpstreamPort || true)
+if ! nc -z 127.0.0.1 7890 2>/dev/null; then
+  [[ -n "$upstream" ]] || fail "工作台代理未启动，已保留本地提交 $commit。"
+  node scripts/sync-proxy.mjs "$upstream" "$proxy_bin/ready" &
+  relay_pid=$!
+  for attempt in {1..60}; do
+    [[ -f "$proxy_bin/ready" ]] && break
+    kill -0 "$relay_pid" 2>/dev/null || break
+    sleep 0.1
+  done
+  [[ -f "$proxy_bin/ready" ]] || fail "本机代理不可用，已保留本地提交 $commit。"
+fi
+
 cat > "$proxy_bin/ssh" <<'SSH'
 #!/bin/sh
 exec /usr/bin/ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=12 \
